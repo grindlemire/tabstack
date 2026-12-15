@@ -28,6 +28,7 @@ import type {
 	Timing,
 } from "../shared/messages";
 import { DEFAULTS, loadSettings, onSettingsChange, type Settings, watchLabel } from "../shared/settings";
+import { createCloseRedirect } from "./closing";
 import { createProfiles } from "./profiles";
 import { parseShortcut } from "./shortcut";
 import { committed, type Jump, order, overlayClosed, putFirst, toFront, withElsewhere } from "./stack";
@@ -57,6 +58,7 @@ interface SessionStore extends ThumbStore {
 	stack?: number[];
 	usedAt?: Record<string, number>;
 	inCall?: Record<string, number[]>;
+	front?: Record<string, number>; // window id -> its front tab (closing.ts)
 }
 
 let stack: number[] = []; // tab ids, most recent first
@@ -98,6 +100,10 @@ async function load() {
 	for (const [id, frames] of Object.entries(saved.inCall ?? {})) {
 		if (ids.has(Number(id))) inCall.set(Number(id), new Set(frames));
 	}
+	closeRedirect.restore(
+		saved.front,
+		tabs.filter((t) => t.active).map((t) => ({ windowId: t.windowId, tabId: t.id! })),
+	);
 	await thumbnails.load(saved, tabs);
 }
 
@@ -146,11 +152,28 @@ function saveCalls() {
 
 const isCall = (tab: chrome.tabs.Tab) => inCall.has(tab.id!) || CALL_PAGES.test(tab.url ?? "");
 
+// Local patch (closing.ts): closing the tab in front goes back to the tab
+// used before it, not the one Chrome picks.
+const closeRedirect = createCloseRedirect({
+	stack: () => stack,
+	setStack: (s) => {
+		stack = s;
+		save();
+	},
+	touch,
+	activate: (tabId) => api.tabs.update(tabId, { active: true }),
+	tabsIn: async (windowId) => (await api.tabs.query({ windowId })).map((t) => t.id!),
+	saveFront: (front) => api.storage.session.set({ front }),
+	now: () => Date.now(),
+});
+
+api.windows.onRemoved.addListener((windowId) => closeRedirect.windowClosed(windowId));
+
 // --- tab tracking ---
 
-api.tabs.onActivated.addListener(async ({ tabId }) => {
+api.tabs.onActivated.addListener(async ({ tabId, windowId }) => {
 	await ready;
-	touch(tabId);
+	if (closeRedirect.activated(windowId, tabId)) touch(tabId);
 	// Chrome has no commands.onChanged, so a shortcut set or cleared at
 	// chrome://extensions/shortcuts reaches the toolbar icon on a tab switch.
 	if (Date.now() - lastIconUpdate > 10_000) updateToolbarIcon();
@@ -169,9 +192,11 @@ api.windows.onFocusChanged.addListener(async (windowId) => {
 	if (tab) touch(tab.id!);
 });
 
-api.tabs.onRemoved.addListener(async (tabId) => {
+api.tabs.onRemoved.addListener(async (tabId, { windowId, isWindowClosing }) => {
 	await ready;
+	const redirect = closeRedirect.removed(windowId, tabId, isWindowClosing);
 	forget(tabId);
+	await redirect;
 });
 
 // Chrome swaps in prerendered pages under a new tab id. The new page takes
